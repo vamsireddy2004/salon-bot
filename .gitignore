@@ -1,0 +1,27 @@
+# Virtual Environment
+venv/
+.venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Secrets & Credentials
+.env
+service_account.json
+credentials.json
+token.json
+flow_private_key.pem
+
+# Large reference PDFs (not needed on server)
+*.pdf
+
+# IDE
+.vscode/
+.idea/
+
+# WhatsApp Bridge
+whatsapp_bridge/node_modules/
+whatsapp_bridge/auth_info_baileys/
+
