@@ -1,10 +1,12 @@
 import os
+import time
 import asyncio
 import logging
 import json
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Optional, Dict, Any
-from fastapi import FastAPI, Form, Request, Response, Query
+from fastapi import FastAPI, Form, Request, Response, Query, BackgroundTasks
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 import uvicorn
@@ -45,6 +47,35 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Toni&Guy WhatsApp Booking Bot", version="2.0.0", lifespan=lifespan)
 
 VERIFY_TOKEN = os.getenv("META_VERIFY_TOKEN", "toniguy_webhook_token")
+
+# Bounded cache of processed WhatsApp message IDs to prevent duplicate replies on Meta retries
+PROCESSED_MESSAGE_IDS: OrderedDict[str, float] = OrderedDict()
+MAX_PROCESSED_IDS = 2000
+STALE_MESSAGE_AGE_SECONDS = 300  # Ignore Meta retries older than 5 minutes
+
+def _should_skip_message(msg: Dict[str, Any]) -> bool:
+    """Returns True if message is a duplicate delivery or a stale Meta webhook retry."""
+    msg_id = msg.get("id")
+    msg_ts = msg.get("timestamp")
+
+    if msg_ts:
+        try:
+            age = time.time() - int(msg_ts)
+            if age > STALE_MESSAGE_AGE_SECONDS:
+                logger.info(f"Skipping stale Meta webhook message {msg_id} (age={int(age)}s)")
+                return True
+        except (TypeError, ValueError):
+            pass
+
+    if msg_id:
+        if msg_id in PROCESSED_MESSAGE_IDS:
+            logger.info(f"Skipping duplicate Meta webhook message {msg_id}")
+            return True
+        PROCESSED_MESSAGE_IDS[msg_id] = time.time()
+        while len(PROCESSED_MESSAGE_IDS) > MAX_PROCESSED_IDS:
+            PROCESSED_MESSAGE_IDS.popitem(last=False)
+
+    return False
 
 class LocalTestRequest(BaseModel):
     phone: str = "whatsapp:+919542932929"
@@ -109,7 +140,7 @@ async def verify_meta_webhook(
 # Inbound Webhook (Twilio Form OR Meta Cloud API JSON)
 # ==========================================================
 @app.post("/webhook")
-async def handle_inbound_webhook(request: Request):
+async def handle_inbound_webhook(request: Request, background_tasks: BackgroundTasks):
     content_type = request.headers.get("content-type", "")
 
     # 1. Handle Meta WhatsApp Cloud API (JSON format)
@@ -125,6 +156,9 @@ async def handle_inbound_webhook(request: Request):
                     messages = value.get("messages", [])
 
                     for msg in messages:
+                        if _should_skip_message(msg):
+                            continue
+
                         sender = msg.get("from")
                         user_phone = f"whatsapp:+{sender}"
 
@@ -135,16 +169,16 @@ async def handle_inbound_webhook(request: Request):
                                 nfm_reply = interactive.get("nfm_reply", {})
                                 response_json_str = nfm_reply.get("response_json", "{}")
                                 flow_data = json.loads(response_json_str)
-                                logger.info(f"Processing Flow response from {user_phone}: {flow_data}")
+                                logger.info(f"Queuing Flow response from {user_phone}: {flow_data}")
 
-                                result_text = process_flow_response(user_phone, flow_data, send_whatsapp_messages=True)
-                                return JSONResponse(content={"status": "flow_processed", "detail": result_text})
+                                background_tasks.add_task(process_flow_response, user_phone, flow_data, True)
+                                return JSONResponse(content={"status": "flow_accepted"})
 
                         # Regular text message (e.g. "hi") -> send interactive WhatsApp Flow
                         if msg.get("type") == "text":
-                            logger.info(f"Received text message from {sender}. Sending WhatsApp Flow...")
-                            send_meta_flow(sender)
-                            return JSONResponse(content={"status": "flow_sent"})
+                            logger.info(f"Queuing WhatsApp Flow for {sender}...")
+                            background_tasks.add_task(send_meta_flow, sender)
+                            return JSONResponse(content={"status": "flow_queued"})
 
             return JSONResponse(content={"status": "ok"})
         except Exception as e:
