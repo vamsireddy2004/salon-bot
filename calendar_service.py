@@ -354,5 +354,97 @@ class GoogleCalendarService:
         logger.info(f"Created Google Calendar event ID: {created_event.get('id')} (Stylist: {stylist_name}, colorId: {color_id})")
         return created_event
 
+    def get_upcoming_events_for_reminders(
+        self,
+        min_minutes_ahead: int = 15,
+        max_minutes_ahead: int = 35,
+        reminder_tag: str = "[REMINDER_30M_SENT]"
+    ) -> List[Dict]:
+        """
+        Returns upcoming salon appointments starting between `min_minutes_ahead`
+        and `max_minutes_ahead` from now that have not yet been tagged with `reminder_tag`.
+        """
+        now = datetime.now(self.tz)
+        window_start = now + timedelta(minutes=min_minutes_ahead)
+        window_end = now + timedelta(minutes=max_minutes_ahead)
+        due_events: List[Dict] = []
+
+        if self.mock_mode or not self.service:
+            for ev in self.mock_events:
+                desc = ev.get("description") or ""
+                if reminder_tag in desc:
+                    continue
+                start_dt = ev.get("start")
+                if start_dt and window_start <= start_dt <= window_end:
+                    due_events.append({
+                        "id": ev["id"],
+                        "summary": ev.get("summary", ""),
+                        "description": desc,
+                        "start": start_dt,
+                        "mock": True,
+                    })
+            return due_events
+
+        try:
+            events_result = self.service.events().list(
+                calendarId=GOOGLE_CALENDAR_ID,
+                timeMin=window_start.isoformat(),
+                timeMax=window_end.isoformat(),
+                singleEvents=True,
+                orderBy="startTime"
+            ).execute()
+
+            for item in events_result.get("items", []):
+                if item.get("status") == "cancelled":
+                    continue
+                desc = item.get("description") or ""
+                if reminder_tag in desc or "Phone:" not in desc:
+                    continue
+                start_raw = item.get("start", {}).get("dateTime")
+                if not start_raw:
+                    continue
+                start_dt = datetime.fromisoformat(start_raw.replace("Z", "+00:00")).astimezone(self.tz)
+                if window_start <= start_dt <= window_end:
+                    due_events.append({
+                        "id": item["id"],
+                        "summary": item.get("summary", ""),
+                        "description": desc,
+                        "start": start_dt,
+                        "mock": False,
+                    })
+            return due_events
+        except Exception as e:
+            logger.error(f"Failed to query upcoming reminder events: {e}")
+            return []
+
+    def mark_reminder_sent(
+        self,
+        event_id: str,
+        existing_description: str,
+        reminder_tag: str = "[REMINDER_30M_SENT]"
+    ) -> bool:
+        """Marks an event's description so duplicate reminders are never sent."""
+        if reminder_tag in existing_description:
+            return True
+        new_description = f"{existing_description.rstrip()}\n{reminder_tag}"
+
+        if self.mock_mode or not self.service:
+            for ev in self.mock_events:
+                if ev.get("id") == event_id:
+                    ev["description"] = new_description
+                    return True
+            return False
+
+        try:
+            self.service.events().patch(
+                calendarId=GOOGLE_CALENDAR_ID,
+                eventId=event_id,
+                body={"description": new_description}
+            ).execute()
+            return True
+        except Exception as e:
+            logger.error(f"Failed to mark reminder sent on event {event_id}: {e}")
+            return False
+
 # Singleton instance
 calendar_service = GoogleCalendarService()

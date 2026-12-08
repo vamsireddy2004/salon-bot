@@ -1,6 +1,8 @@
 import os
+import asyncio
 import logging
 import json
+from contextlib import asynccontextmanager
 from typing import Optional, Dict, Any
 from fastapi import FastAPI, Form, Request, Response, Query
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -12,6 +14,7 @@ from twilio_service import create_twiml_response
 from calendar_service import calendar_service
 from flow_service import process_flow_response, build_flow_interactive_message, DEFAULT_FLOW_ID
 from meta_service import send_meta_flow, send_meta_text
+from reminder_service import process_upcoming_reminders
 
 # Logging configuration
 logging.basicConfig(
@@ -20,7 +23,26 @@ logging.basicConfig(
 )
 logger = logging.getLogger("saloon_bot")
 
-app = FastAPI(title="Toni&Guy WhatsApp Booking Bot", version="2.0.0")
+async def _reminder_loop():
+    """Checks Google Calendar every 5 minutes to send 30-min-before WhatsApp reminders."""
+    while True:
+        try:
+            result = await asyncio.to_thread(process_upcoming_reminders)
+            if result.get("due_count", 0) > 0:
+                logger.info(f"30-min reminder check: {result}")
+        except Exception as e:
+            logger.error(f"Error in reminder loop: {e}")
+        await asyncio.sleep(300)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    task = asyncio.create_task(_reminder_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+
+app = FastAPI(title="Toni&Guy WhatsApp Booking Bot", version="2.0.0", lifespan=lifespan)
 
 VERIFY_TOKEN = os.getenv("META_VERIFY_TOKEN", "toniguy_webhook_token")
 
@@ -34,6 +56,14 @@ def health_check():
         "status": "healthy",
         "mock_calendar_mode": calendar_service.mock_mode
     }
+
+@app.api_route("/check-reminders", methods=["GET", "POST"])
+def trigger_reminders():
+    """
+    Checks Google Calendar for appointments starting in ~30 minutes and sends WhatsApp reminders.
+    Can also be pinged every 5 minutes by an external cron (e.g., cron-job.org) on Render free tier.
+    """
+    return process_upcoming_reminders()
 
 @app.get("/privacy", response_class=HTMLResponse)
 def privacy_policy():
