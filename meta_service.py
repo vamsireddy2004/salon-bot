@@ -69,27 +69,12 @@ def build_stylist_slots_payload(target_date: date = None) -> Dict[str, List[Dict
                     orderBy="startTime"
                 ).execute()
                 for item in events_result.get("items", []):
-                    if item.get("status") == "cancelled":
+                    parsed = calendar_service.parse_event_interval_and_stylists(item)
+                    if not parsed:
                         continue
-                    s_raw = item.get("start", {}).get("dateTime")
-                    e_raw = item.get("end", {}).get("dateTime")
-                    if not s_raw or not e_raw:
-                        continue
-                    s_dt = datetime.fromisoformat(s_raw.replace("Z", "+00:00")).astimezone(tz)
-                    e_dt = datetime.fromisoformat(e_raw.replace("Z", "+00:00")).astimezone(tz)
-                    summary_text = (item.get("summary") or "").lower()
-                    desc_text = (item.get("description") or "").lower()
-                    event_color = str(item.get("colorId") or "")
-                    for sid in ALL_STYLIST_IDS:
-                        s_info = STYLISTS[sid]
-                        s_name = s_info["name"].lower()
-                        s_first = s_name.split()[0]
-                        if (
-                            s_name in summary_text
-                            or s_name in desc_text
-                            or f"stylist: {s_first}" in desc_text
-                            or event_color == s_info["color_id"]
-                        ):
+                    s_dt, e_dt, matched_ids = parsed
+                    for sid in matched_ids:
+                        if sid in busy_by_stylist:
                             busy_by_stylist[sid].append((s_dt, e_dt))
             except Exception as e:
                 logger.error(f"Error fetching calendar events for {d}: {e}")

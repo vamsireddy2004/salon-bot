@@ -162,11 +162,59 @@ class GoogleCalendarService:
             self.mock_mode = True
             logger.error(f"Error initializing Google Calendar client: {e}. Falling back to MOCK mode.")
 
+    def parse_event_interval_and_stylists(self, item: Dict) -> Optional[Tuple[datetime, datetime, List[str]]]:
+        """
+        Parses a Google Calendar event (either timed `dateTime` or All-Day `date`)
+        and returns `(start_dt, end_dt, matching_stylist_ids)`.
+        Supports leave/holiday events such as 'Simran Leave', 'Aarav Off', or 'Salon Closed'.
+        """
+        if item.get("status") == "cancelled":
+            return None
+
+        start_obj = item.get("start", {})
+        end_obj = item.get("end", {})
+
+        if start_obj.get("dateTime") and end_obj.get("dateTime"):
+            s = datetime.fromisoformat(start_obj["dateTime"].replace("Z", "+00:00")).astimezone(self.tz)
+            e = datetime.fromisoformat(end_obj["dateTime"].replace("Z", "+00:00")).astimezone(self.tz)
+        elif start_obj.get("date") and end_obj.get("date"):
+            # All-day Google Calendar event (end.date is exclusive in Google Calendar API)
+            s_date = date.fromisoformat(start_obj["date"])
+            e_date = date.fromisoformat(end_obj["date"]) - timedelta(days=1)
+            if e_date < s_date:
+                e_date = s_date
+            s = self.tz.localize(datetime.combine(s_date, time(0, 0, 0)))
+            e = self.tz.localize(datetime.combine(e_date, time(23, 59, 59)))
+        else:
+            return None
+
+        summary_text = (item.get("summary") or "").lower()
+        desc_text = (item.get("description") or "").lower()
+        event_color = str(item.get("colorId") or "")
+
+        if any(k in summary_text or k in desc_text for k in ["salon closed", "all stylists", "holiday"]):
+            return (s, e, list(STYLISTS.keys()))
+
+        matched_ids: List[str] = []
+        for sid, s_info in STYLISTS.items():
+            s_name = s_info["name"].lower()
+            s_first = s_name.split()[0]
+            if (
+                s_name in summary_text
+                or s_name in desc_text
+                or s_first in summary_text
+                or f"stylist: {s_first}" in desc_text
+                or event_color == s_info["color_id"]
+            ):
+                matched_ids.append(sid)
+
+        return (s, e, matched_ids)
+
     def get_busy_intervals(self, target_date: date, stylist_id: Optional[str] = None) -> List[Tuple[datetime, datetime]]:
         """
         Fetch busy time intervals for the specified date.
         If stylist_id is provided, filters events on the single calendar for that specific stylist
-        (matching stylist name or stylist colorId).
+        (matching stylist name, first name, stylist colorId, or salon-wide closure).
         """
         stylist_info = STYLISTS.get(stylist_id.lower()) if stylist_id else None
 
@@ -174,9 +222,9 @@ class GoogleCalendarService:
             busy = []
             for ev in self.mock_events:
                 s, e = ev['start'], ev['end']
-                if s.date() == target_date:
+                if s.date() <= target_date <= e.date():
                     if stylist_info:
-                        if ev.get("stylist_id") == stylist_info["id"]:
+                        if ev.get("stylist_id") in (stylist_info["id"], "ALL"):
                             busy.append((s, e))
                     else:
                         busy.append((s, e))
@@ -198,34 +246,12 @@ class GoogleCalendarService:
             parsed_busy = []
 
             for item in items:
-                if item.get('status') == 'cancelled':
+                parsed = self.parse_event_interval_and_stylists(item)
+                if not parsed:
                     continue
-
-                start_raw = item.get('start', {}).get('dateTime')
-                end_raw = item.get('end', {}).get('dateTime')
-                if not start_raw or not end_raw:
+                s, e, matched_ids = parsed
+                if stylist_info and stylist_info["id"] not in matched_ids:
                     continue
-
-                # If filtering for a specific stylist, check if this event belongs to that stylist
-                if stylist_info:
-                    summary_text = (item.get('summary') or "").lower()
-                    desc_text = (item.get('description') or "").lower()
-                    event_color = str(item.get('colorId') or "")
-
-                    stylist_name_lower = stylist_info["name"].lower()
-                    stylist_first_lower = stylist_name_lower.split()[0]
-
-                    matches_stylist = (
-                        stylist_name_lower in summary_text
-                        or stylist_name_lower in desc_text
-                        or f"stylist: {stylist_first_lower}" in desc_text
-                        or event_color == stylist_info["color_id"]
-                    )
-                    if not matches_stylist:
-                        continue
-
-                s = datetime.fromisoformat(start_raw.replace('Z', '+00:00')).astimezone(self.tz)
-                e = datetime.fromisoformat(end_raw.replace('Z', '+00:00')).astimezone(self.tz)
                 parsed_busy.append((s, e))
 
             return parsed_busy
