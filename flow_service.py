@@ -10,6 +10,7 @@ Handler for the Single 3-Screen WhatsApp Flow (META_FLOW_ID = 1677624554068046):
   Live Available Time Slots from Google Calendar for the selected Stylist -> Confirm Appointment!
 """
 
+import re
 import json
 import logging
 from typing import Dict, Any, Optional, List
@@ -27,6 +28,7 @@ from meta_service import (
     send_meta_slot_flow,
     send_meta_reschedule_flow,
     send_meta_text,
+    send_meta_buttons,
     MALE_KIDS_STYLISTS,
     FEMALE_EXCLUSIVE_STYLISTS
 )
@@ -262,43 +264,202 @@ def _book_and_send_confirmation(
 
     end_slot = chosen_slot + timedelta(minutes=booking_duration)
     service_names = [s["name"] for s in session["selected_services"]]
+    reschedule_event_id = session.get("reschedule_event_id")
 
-    calendar_service.book_appointment(
-        customer_name=session["customer_name"],
-        customer_phone=user_phone,
-        service_names=service_names,
-        start_time=chosen_slot,
-        duration_minutes=booking_duration,
-        stylist_id=assigned_stylist_id
-    )
+    if reschedule_event_id:
+        updated = calendar_service.reschedule_appointment(
+            event_id=reschedule_event_id,
+            new_start_time=chosen_slot,
+            duration_minutes=booking_duration,
+            stylist_id=assigned_stylist_id
+        )
+        event_id = (updated or {}).get("id") or reschedule_event_id
+        header_banner = "🔄 *APPOINTMENT RESCHEDULED!* 🔄"
+    else:
+        created = calendar_service.book_appointment(
+            customer_name=session["customer_name"],
+            customer_phone=user_phone,
+            service_names=service_names,
+            start_time=chosen_slot,
+            duration_minutes=booking_duration,
+            stylist_id=assigned_stylist_id
+        )
+        event_id = (created or {}).get("id", "")
+        header_banner = "🎉 *APPOINTMENT CONFIRMED!* 🎉"
 
     date_str = chosen_slot.strftime("%A, %d %B %Y")
     time_range = f"{chosen_slot.strftime('%I:%M %p')} - {end_slot.strftime('%I:%M %p')}"
     services_bullet_list = "\n".join([f"  • {s['name']} (₹{s['price']:.0f})" for s in session["selected_services"]])
 
     confirmation_text = (
-        f"🎉 *APPOINTMENT CONFIRMED!* 🎉\n\n"
+        f"{header_banner}\n\n"
         f"✂️ *{SALON_NAME}*\n"
-        f"_{SALON_TAGLINE}_\n"
         f"📍 *Location:* {SALON_LOCATION}\n\n"
-        f"👤 *Customer Name:* {session['customer_name']}\n"
-        f"🚻 *Category:* {session['gender'].capitalize()}\n"
-        f"💇 *Stylist:* {stylist_name} _({color_name} Calendar Event)_\n"
-        f"✂️ *Selected Services ({len(session['selected_services'])}):*\n{services_bullet_list}\n\n"
+        f"👤 *Customer:* {session['customer_name']}\n"
+        f"💇 *Stylist:* {stylist_name} _({color_name})_\n"
+        f"✂️ *Services ({len(session['selected_services'])}):*\n{services_bullet_list}\n\n"
         f"📅 *Date:* {date_str}\n"
-        f"⏰ *Confirmed Time Slot:* {time_range}\n"
-        f"💰 *Total Estimated Bill:* ₹{session['total_price']:.0f}\n\n"
-        f"🗓️ Added to *{stylist_name}'s* schedule on Google Calendar!\n"
-        f"We look forward to styling you at Toni&Guy!\n\n"
-        f"_(Send *Hi* anytime to book another appointment)_"
+        f"⏰ *Time:* {time_range}\n"
+        f"💰 *Est. Bill:* ₹{session['total_price']:.0f}\n\n"
+        f"🗓️ Updated on *{stylist_name}'s* Google Calendar!\n"
+        f"_(Need changes? Tap below or send *Hi* to book again)_"
     )
 
     PENDING_BOOKINGS.pop(cleaned_phone, None)
 
     if send_whatsapp_messages:
-        send_meta_text(cleaned_phone, confirmation_text)
+        buttons = [
+            {"id": f"ACTION_RESCHEDULE:{event_id}" if event_id else "ACTION_RESCHEDULE", "title": "📅 Reschedule"},
+            {"id": f"ACTION_CANCEL:{event_id}" if event_id else "ACTION_CANCEL", "title": "❌ Cancel"},
+        ]
+        sent = send_meta_buttons(cleaned_phone, confirmation_text, buttons)
+        if not sent:
+            send_meta_text(cleaned_phone, confirmation_text)
 
     return confirmation_text
+
+
+def _session_from_calendar_event(ev: Dict[str, Any]) -> Dict[str, Any]:
+    """Reconstructs a booking session dict from a Google Calendar event."""
+    desc = ev.get("description") or ""
+
+    def _field(name: str, default: str = "") -> str:
+        m = re.search(rf"^{re.escape(name)}:\s*(.+)$", desc, re.MULTILINE | re.IGNORECASE)
+        return m.group(1).strip() if m else default
+
+    customer_name = _field("Customer", "Valued Guest")
+    services_raw = _field("Services", "Salon Service")
+    dur_raw = _field("Duration", "30")
+    dur_digits = "".join(filter(str.isdigit, dur_raw))
+    duration = min(max(int(dur_digits) if dur_digits else 30, 30), 120)
+
+    matched_services = []
+    for s_name in [x.strip() for x in services_raw.split(",") if x.strip()]:
+        found = next((v for v in SERVICES_CATALOG.values() if v["name"].lower() == s_name.lower()), None)
+        if found:
+            matched_services.append(found)
+    if not matched_services:
+        matched_services = [{"name": services_raw, "price": 0.0, "duration": duration, "category": "Salon"}]
+
+    total_price = sum(s["price"] for s in matched_services)
+    return {
+        "customer_name": customer_name,
+        "gender": matched_services[0].get("category", "male").lower(),
+        "stylist_id": ev.get("stylist_id") or "aarav",
+        "target_date": ev["start"].date(),
+        "selected_services": matched_services,
+        "total_price": total_price,
+        "booking_duration": duration,
+        "reschedule_event_id": ev["id"],
+    }
+
+
+def _find_target_event(user_phone: str, target_event_id: str = "") -> Optional[Dict[str, Any]]:
+    upcoming = calendar_service.get_upcoming_appointments_by_phone(user_phone)
+    if not upcoming:
+        return None
+    if target_event_id:
+        for ev in upcoming:
+            if ev.get("id") == target_event_id:
+                return ev
+    return upcoming[0]
+
+
+def handle_booking_action(user_phone: str, action: str, send_whatsapp_messages: bool = True) -> str:
+    """
+    Handles Reschedule and Cancel actions triggered via WhatsApp interactive buttons
+    or text commands ('reschedule', 'cancel').
+    """
+    cleaned_phone = "".join(filter(str.isdigit, user_phone))
+    act = (action or "").strip()
+
+    if act == "KEEP_APPOINTMENT":
+        msg = "👍 Your appointment remains confirmed! We look forward to seeing you at Toni&Guy."
+        if send_whatsapp_messages:
+            send_meta_text(cleaned_phone, msg)
+        return msg
+
+    if act.startswith("CONFIRM_CANCEL:"):
+        event_id = act.split(":", 1)[1].strip()
+        ok = calendar_service.cancel_appointment(event_id)
+        if ok:
+            PENDING_BOOKINGS.pop(cleaned_phone, None)
+            msg = (
+                "❌ *Appointment Cancelled*\n\n"
+                "Your appointment has been removed from Google Calendar and the time slot is now released.\n\n"
+                "_(Send *Hi* anytime to book a new appointment!)_"
+            )
+        else:
+            msg = "⚠️ We couldn't find that active appointment (it may already be cancelled). Send *Hi* to book a new one."
+        if send_whatsapp_messages:
+            send_meta_text(cleaned_phone, msg)
+        return msg
+
+    if act.startswith("ACTION_CANCEL") or act.lower() == "cancel":
+        target_id = act.split(":", 1)[1].strip() if ":" in act else ""
+        ev = _find_target_event(user_phone, target_id)
+        if not ev:
+            msg = "ℹ️ We couldn't find any upcoming appointment for your number. Send *Hi* to book a new appointment!"
+            if send_whatsapp_messages:
+                send_meta_text(cleaned_phone, msg)
+            return msg
+
+        start_dt: datetime = ev["start"]
+        stylist_name = STYLISTS.get(ev.get("stylist_id", "aarav"), STYLISTS["aarav"])["name"]
+        confirm_prompt = (
+            f"❓ *Cancel Your Appointment?*\n\n"
+            f"📅 *Date:* {start_dt.strftime('%A, %d %b %Y')}\n"
+            f"⏰ *Time:* {start_dt.strftime('%I:%M %p')}\n"
+            f"💇 *Stylist:* {stylist_name}\n\n"
+            f"Are you sure you want to cancel this booking?"
+        )
+        if send_whatsapp_messages:
+            send_meta_buttons(
+                cleaned_phone,
+                confirm_prompt,
+                [
+                    {"id": f"CONFIRM_CANCEL:{ev['id']}", "title": "✅ Yes, Cancel It"},
+                    {"id": "KEEP_APPOINTMENT", "title": "↩️ Keep It"},
+                ],
+                header_text="Confirm Cancellation",
+            )
+        return confirm_prompt
+
+    if act.startswith("ACTION_RESCHEDULE") or act.lower() == "reschedule":
+        target_id = act.split(":", 1)[1].strip() if ":" in act else ""
+        ev = _find_target_event(user_phone, target_id)
+        if not ev:
+            msg = "ℹ️ We couldn't find any upcoming appointment to reschedule. Send *Hi* to book a new appointment!"
+            if send_whatsapp_messages:
+                send_meta_text(cleaned_phone, msg)
+            return msg
+
+        session = _session_from_calendar_event(ev)
+        PENDING_BOOKINGS[cleaned_phone] = session
+
+        start_dt: datetime = ev["start"]
+        stylist_name = STYLISTS.get(session["stylist_id"], STYLISTS["aarav"])["name"]
+        date_display = start_dt.strftime("%A, %d %b %Y at %I:%M %p")
+
+        if send_whatsapp_messages:
+            send_meta_reschedule_flow(
+                to_phone=cleaned_phone,
+                stylist_name=stylist_name,
+                date_display=date_display,
+                header_text="📅 Reschedule Appointment",
+                body_text=(
+                    f"Let's reschedule your appointment currently booked for *{date_display}* with *{stylist_name}*.\n\n"
+                    f"Tap below to pick your new date (and stylist if you'd like to change):"
+                ),
+                notice_text=(
+                    f"Current booking: {date_display} with {stylist_name}.\n\n"
+                    f"Choose your new preferred date and stylist below:"
+                ),
+                cta_label="Pick New Date",
+            )
+        return f"Sent reschedule flow for event {ev['id']}"
+
+    return "Unknown action"
 
 
 def _clean_flow_val(val: Any) -> str:
@@ -442,15 +603,19 @@ def process_flow_response(user_phone: str, flow_payload: Dict[str, Any], send_wh
     if flow_step == "step_3_change_date":
         session = PENDING_BOOKINGS.get(cleaned_phone)
         if not session:
-            session = {
-                "customer_name": "Valued Guest",
-                "gender": "male",
-                "stylist_id": "any",
-                "target_date": datetime.now(pytz.timezone(TIMEZONE)).date() + timedelta(days=1),
-                "selected_services": [SERVICES_CATALOG["m1"]],
-                "total_price": 350.0,
-                "booking_duration": 30
-            }
+            existing_ev = _find_target_event(user_phone)
+            if existing_ev:
+                session = _session_from_calendar_event(existing_ev)
+            else:
+                session = {
+                    "customer_name": "Valued Guest",
+                    "gender": "male",
+                    "stylist_id": "any",
+                    "target_date": datetime.now(pytz.timezone(TIMEZONE)).date() + timedelta(days=1),
+                    "selected_services": [SERVICES_CATALOG["m1"]],
+                    "total_price": 350.0,
+                    "booking_duration": 30
+                }
             PENDING_BOOKINGS[cleaned_phone] = session
 
         day_option = _clean_flow_val(flow_payload.get("day_option")) or "tomorrow"

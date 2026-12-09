@@ -446,5 +446,143 @@ class GoogleCalendarService:
             logger.error(f"Failed to mark reminder sent on event {event_id}: {e}")
             return False
 
+    def get_upcoming_appointments_by_phone(self, customer_phone: str, limit: int = 5) -> List[Dict]:
+        """
+        Finds upcoming appointments for a customer by matching the last 10 digits
+        of their phone number in the Google Calendar event description.
+        """
+        digits = "".join(filter(str.isdigit, customer_phone))
+        phone_tail = digits[-10:] if len(digits) >= 10 else digits
+        if not phone_tail:
+            return []
+
+        now = datetime.now(self.tz)
+        results: List[Dict] = []
+
+        if self.mock_mode or not self.service:
+            for ev in sorted(self.mock_events, key=lambda x: x["start"]):
+                desc = ev.get("description") or ""
+                ev_digits = "".join(filter(str.isdigit, desc))
+                if phone_tail in ev_digits and ev["start"] >= now - timedelta(minutes=15):
+                    results.append({
+                        "id": ev["id"],
+                        "summary": ev.get("summary", ""),
+                        "description": desc,
+                        "start": ev["start"],
+                        "end": ev["end"],
+                        "stylist_id": ev.get("stylist_id") or "aarav",
+                    })
+                    if len(results) >= limit:
+                        break
+            return results
+
+        try:
+            events_result = self.service.events().list(
+                calendarId=GOOGLE_CALENDAR_ID,
+                timeMin=(now - timedelta(minutes=15)).isoformat(),
+                maxResults=50,
+                singleEvents=True,
+                orderBy="startTime"
+            ).execute()
+
+            for item in events_result.get("items", []):
+                if item.get("status") == "cancelled":
+                    continue
+                desc = item.get("description") or ""
+                desc_digits = "".join(filter(str.isdigit, desc))
+                if phone_tail not in desc_digits:
+                    continue
+
+                s_raw = item.get("start", {}).get("dateTime")
+                e_raw = item.get("end", {}).get("dateTime")
+                if not s_raw or not e_raw:
+                    continue
+
+                s_dt = datetime.fromisoformat(s_raw.replace("Z", "+00:00")).astimezone(self.tz)
+                e_dt = datetime.fromisoformat(e_raw.replace("Z", "+00:00")).astimezone(self.tz)
+
+                # Detect stylist_id from summary/colorId
+                summary_lower = (item.get("summary") or "").lower()
+                color_id = str(item.get("colorId") or "")
+                matched_stylist = "aarav"
+                for sid, sinfo in STYLISTS.items():
+                    if sinfo["name"].lower() in summary_lower or color_id == sinfo["color_id"]:
+                        matched_stylist = sid
+                        break
+
+                results.append({
+                    "id": item["id"],
+                    "summary": item.get("summary", ""),
+                    "description": desc,
+                    "start": s_dt,
+                    "end": e_dt,
+                    "stylist_id": matched_stylist,
+                })
+                if len(results) >= limit:
+                    break
+            return results
+        except Exception as e:
+            logger.error(f"Failed to fetch upcoming appointments for {customer_phone}: {e}")
+            return []
+
+    def reschedule_appointment(
+        self,
+        event_id: str,
+        new_start_time: datetime,
+        duration_minutes: int,
+        stylist_id: Optional[str] = None
+    ) -> Optional[Dict]:
+        """Moves an existing appointment to a new start/end time and clears old reminder tags."""
+        new_end_time = new_start_time + timedelta(minutes=duration_minutes)
+
+        if self.mock_mode or not self.service:
+            for ev in self.mock_events:
+                if ev.get("id") == event_id:
+                    ev["start"] = new_start_time
+                    ev["end"] = new_end_time
+                    ev["description"] = (ev.get("description") or "").replace("\n[REMINDER_30M_SENT]", "")
+                    if stylist_id and stylist_id in STYLISTS:
+                        ev["stylist_id"] = stylist_id
+                        ev["colorId"] = STYLISTS[stylist_id]["color_id"]
+                    return ev
+            return None
+
+        try:
+            existing = self.service.events().get(calendarId=GOOGLE_CALENDAR_ID, eventId=event_id).execute()
+            desc = (existing.get("description") or "").replace("\n[REMINDER_30M_SENT]", "")
+            patch_body: Dict = {
+                "description": desc,
+                "start": {"dateTime": new_start_time.isoformat(), "timeZone": TIMEZONE},
+                "end": {"dateTime": new_end_time.isoformat(), "timeZone": TIMEZONE},
+            }
+            if stylist_id and stylist_id in STYLISTS:
+                patch_body["colorId"] = STYLISTS[stylist_id]["color_id"]
+
+            updated = self.service.events().patch(
+                calendarId=GOOGLE_CALENDAR_ID,
+                eventId=event_id,
+                body=patch_body
+            ).execute()
+            logger.info(f"Rescheduled Google Calendar event {event_id} to {new_start_time}")
+            return updated
+        except Exception as e:
+            logger.error(f"Failed to reschedule event {event_id}: {e}")
+            return None
+
+    def cancel_appointment(self, event_id: str) -> bool:
+        """Deletes an appointment from Google Calendar, freeing the slot."""
+        if self.mock_mode or not self.service:
+            before = len(self.mock_events)
+            self.mock_events = [ev for ev in self.mock_events if ev.get("id") != event_id]
+            return len(self.mock_events) < before
+
+        try:
+            self.service.events().delete(calendarId=GOOGLE_CALENDAR_ID, eventId=event_id).execute()
+            logger.info(f"Cancelled Google Calendar event {event_id}")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to cancel event {event_id}: {e}")
+            return False
+
 # Singleton instance
 calendar_service = GoogleCalendarService()

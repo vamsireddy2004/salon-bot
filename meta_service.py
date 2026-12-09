@@ -320,10 +320,15 @@ def send_meta_slot_flow(
 def send_meta_reschedule_flow(
     to_phone: str,
     stylist_name: str,
-    date_display: str
+    date_display: str,
+    header_text: str = "📅 No Slots on Selected Date",
+    body_text: str = "",
+    notice_text: str = "",
+    cta_label: str = "Select Another Date",
 ) -> bool:
     """
-    Fallback Reschedule Flow: Triggered when a stylist has NO available slots on the customer's selected date.
+    Sends the Date/Stylist Change Flow (Flow 3), used both when a date is full
+    and when a customer clicks Reschedule.
     """
     phone_number_id, access_token, _, _, date_flow_id = _get_creds()
     cleaned_phone = "".join(filter(str.isdigit, to_phone))
@@ -333,10 +338,16 @@ def send_meta_reschedule_flow(
         "Content-Type": "application/json"
     }
 
-    notice_text = (
-        f"Sorry, {stylist_name} is fully booked on {date_display}.\n\n"
-        f"Please select another date or stylist below to view open time slots:"
-    )
+    if not notice_text:
+        notice_text = (
+            f"Sorry, {stylist_name} is fully booked on {date_display}.\n\n"
+            f"Please select another date or stylist below to view open time slots:"
+        )
+    if not body_text:
+        body_text = (
+            f"⚠️ *{stylist_name}* has no available time slots left on *{date_display}*.\n\n"
+            f"Tap the button below to select another date and view available slots:"
+        )
 
     payload = {
         "messaging_product": "whatsapp",
@@ -347,13 +358,10 @@ def send_meta_reschedule_flow(
             "type": "flow",
             "header": {
                 "type": "text",
-                "text": "📅 No Slots on Selected Date"
+                "text": header_text[:60]
             },
             "body": {
-                "text": (
-                    f"⚠️ *{stylist_name}* has no available time slots left on *{date_display}*.\n\n"
-                    f"Tap the button below to select another date and view available slots:"
-                )
+                "text": body_text[:1024]
             },
             "footer": {
                 "text": "Toni&Guy Rajahmundry"
@@ -364,7 +372,7 @@ def send_meta_reschedule_flow(
                     "flow_message_version": "3",
                     "flow_token": f"step3_{cleaned_phone}",
                     "flow_id": date_flow_id,
-                    "flow_cta": "Select Another Date",
+                    "flow_cta": cta_label[:20],
                     "flow_action": "navigate",
                     "flow_action_payload": {
                         "screen": "CHANGE_DATE_SCREEN",
@@ -383,6 +391,62 @@ def send_meta_reschedule_flow(
         return res.status_code in [200, 201]
     except Exception as e:
         logger.error(f"Error sending Reschedule Flow to {cleaned_phone}: {e}")
+        return False
+
+
+def send_meta_buttons(
+    to_phone: str,
+    body_text: str,
+    buttons: List[Dict[str, str]],
+    header_text: str = "",
+    footer_text: str = "Toni&Guy Rajahmundry"
+) -> bool:
+    """
+    Sends an interactive reply-button message (up to 3 buttons, titles max 20 chars).
+    """
+    phone_number_id, access_token, _, _, _ = _get_creds()
+    cleaned_phone = "".join(filter(str.isdigit, to_phone))
+    url = f"https://graph.facebook.com/v21.0/{phone_number_id}/messages"
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json"
+    }
+
+    interactive_obj: Dict[str, Any] = {
+        "type": "button",
+        "body": {"text": body_text[:1024]},
+        "action": {
+            "buttons": [
+                {
+                    "type": "reply",
+                    "reply": {
+                        "id": btn["id"],
+                        "title": btn["title"][:20]
+                    }
+                }
+                for btn in buttons[:3]
+            ]
+        }
+    }
+    if header_text:
+        interactive_obj["header"] = {"type": "text", "text": header_text[:60]}
+    if footer_text:
+        interactive_obj["footer"] = {"text": footer_text[:60]}
+
+    payload = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": cleaned_phone,
+        "type": "interactive",
+        "interactive": interactive_obj,
+    }
+
+    try:
+        res = requests.post(url, headers=headers, json=payload, timeout=10)
+        logger.info(f"Send Buttons to {cleaned_phone}: {res.status_code} - {res.text}")
+        return res.status_code in [200, 201]
+    except Exception as e:
+        logger.error(f"Error sending Buttons to {cleaned_phone}: {e}")
         return False
 
 

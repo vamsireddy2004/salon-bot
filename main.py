@@ -14,7 +14,12 @@ import uvicorn
 from conversation_manager import conversation_manager
 from twilio_service import create_twiml_response
 from calendar_service import calendar_service
-from flow_service import process_flow_response, build_flow_interactive_message, DEFAULT_FLOW_ID
+from flow_service import (
+    process_flow_response,
+    build_flow_interactive_message,
+    handle_booking_action,
+    DEFAULT_FLOW_ID,
+)
 from meta_service import send_meta_flow, send_meta_text
 from reminder_service import process_upcoming_reminders
 
@@ -162,10 +167,11 @@ async def handle_inbound_webhook(request: Request, background_tasks: BackgroundT
                         sender = msg.get("from")
                         user_phone = f"whatsapp:+{sender}"
 
-                        # Check if message is a completed WhatsApp Flow (nfm_reply)
+                        # Check if message is an interactive reply (Flow nfm_reply OR button_reply)
                         if msg.get("type") == "interactive":
                             interactive = msg.get("interactive", {})
-                            if interactive.get("type") == "nfm_reply":
+                            itype = interactive.get("type")
+                            if itype == "nfm_reply":
                                 nfm_reply = interactive.get("nfm_reply", {})
                                 response_json_str = nfm_reply.get("response_json", "{}")
                                 flow_data = json.loads(response_json_str)
@@ -174,8 +180,24 @@ async def handle_inbound_webhook(request: Request, background_tasks: BackgroundT
                                 background_tasks.add_task(process_flow_response, user_phone, flow_data, True)
                                 return JSONResponse(content={"status": "flow_accepted"})
 
-                        # Regular text message (e.g. "hi") -> send interactive WhatsApp Flow
+                            if itype == "button_reply":
+                                button_id = interactive.get("button_reply", {}).get("id", "")
+                                logger.info(f"Queuing button action '{button_id}' from {user_phone}")
+                                background_tasks.add_task(handle_booking_action, user_phone, button_id, True)
+                                return JSONResponse(content={"status": "action_queued"})
+
+                        # Text message: check for reschedule/cancel commands or launch booking Flow
                         if msg.get("type") == "text":
+                            text_body = (msg.get("text", {}).get("body") or "").strip().lower()
+                            if text_body in ["reschedule", "reschedule appointment"]:
+                                logger.info(f"Queuing text reschedule for {sender}...")
+                                background_tasks.add_task(handle_booking_action, user_phone, "reschedule", True)
+                                return JSONResponse(content={"status": "reschedule_queued"})
+                            if text_body in ["cancel", "cancel appointment"]:
+                                logger.info(f"Queuing text cancel for {sender}...")
+                                background_tasks.add_task(handle_booking_action, user_phone, "cancel", True)
+                                return JSONResponse(content={"status": "cancel_queued"})
+
                             logger.info(f"Queuing WhatsApp Flow for {sender}...")
                             background_tasks.add_task(send_meta_flow, sender)
                             return JSONResponse(content={"status": "flow_queued"})
