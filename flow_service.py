@@ -231,12 +231,53 @@ def _dispatch_slots_or_reschedule(cleaned_phone: str, session: Dict[str, Any]) -
         )
         return f"Sent {len(formatted_slots)} available slots for {stylist_name} on {date_display}."
     else:
+        gender = session.get("gender", "male")
+        candidate_pool = FEMALE_EXCLUSIVE_STYLISTS if gender == "female" else MALE_KIDS_STYLISTS
+        alt_names = [
+            STYLISTS[sid]["name"]
+            for sid in candidate_pool
+            if sid != stylist_id and _get_open_slots_on_date(target_date, booking_duration, sid)
+        ]
+
+        if alt_names:
+            alt_line = " • ".join(alt_names)
+            header_text = "✨ Stylist Availability Update"
+            body_text = (
+                f"*{SALON_NAME}*\n\n"
+                f"We're sorry — *{stylist_name}* is unavailable on *{date_display}*.\n\n"
+                f"💇 *Available Stylists on This Date:*\n"
+                f"• {alt_line}\n\n"
+                f"Tap below to switch your stylist or pick another date:"
+            )
+            notice_text = (
+                f"{stylist_name} is unavailable on {date_display}.\n\n"
+                f"Available on {date_display}: {alt_line}.\n"
+                f"Select another stylist or choose a new date below:"
+            )
+            cta_label = "Choose Date/Stylist"
+        else:
+            header_text = "✨ Schedule Availability Update"
+            body_text = (
+                f"*{SALON_NAME}*\n\n"
+                f"All of our stylists are fully booked on *{date_display}*.\n\n"
+                f"Tap below to select another preferred date and view open time slots:"
+            )
+            notice_text = (
+                f"All stylists are booked on {date_display}.\n\n"
+                f"Please choose another date below to view available slots:"
+            )
+            cta_label = "Select Another Date"
+
         send_meta_reschedule_flow(
             to_phone=cleaned_phone,
             stylist_name=stylist_name,
-            date_display=date_display
+            date_display=date_display,
+            header_text=header_text,
+            body_text=body_text,
+            notice_text=notice_text,
+            cta_label=cta_label,
         )
-        return f"No slots available for {stylist_name} on {date_display}. Sent date change flow."
+        return f"No slots available for {stylist_name} on {date_display}. Sent availability update flow."
 
 
 def _book_and_send_confirmation(
